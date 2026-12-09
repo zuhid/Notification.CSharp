@@ -1,0 +1,188 @@
+# Builds Notification, runs Notification.Tests against Mailpit and, outside pull requests, deploys
+# to the zu-app-test-notification Linux Web App. See app-pipeline.md for the reasoning behind each step.
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: agentPool
+    displayName: Agent pool
+    type: string
+    default: Default
+    values:
+      - Default           # self-hosted agent
+      - Azure Pipelines   # Microsoft-hosted agent (ubuntu-latest)
+
+variables:
+  solution: Notification.slnx
+  appProject: Notification/Notification.csproj
+  testProject: Notification.Tests/Notification.Tests.csproj
+  buildConfiguration: Release # Release references the Zuhid.Base NuGet package instead of the local ../Base.CSharp project
+  NUGET_PACKAGES: $(Pipeline.Workspace)/.nuget/packages
+  coverageDirectory: $(Agent.TempDirectory) # where DotNetCoreCLI@2 test writes the coverage XML
+  mailpitLog: $(Agent.TempDirectory)/mailpit.log
+  isDeployable: $[ne(variables['Build.Reason'], 'PullRequest')]
+
+jobs:
+  - job: build_test_deploy
+    displayName: Build, Test and Deploy
+    timeoutInMinutes: 20
+    # Template expressions only expand inside jobs, so the pool is set here rather than at the root.
+    pool:
+      name: ${{ parameters.agentPool }}
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+
+    steps:
+      - checkout: self
+        clean: true
+
+      # The self-hosted Default agent already has the .NET 10 SDK and Mailpit installed.
+      - ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+          - task: UseDotNet@2
+            displayName: Install .NET 10 SDK
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+
+          - script: curl -sSL https://raw.githubusercontent.com/axllent/mailpit/develop/install.sh | sudo bash
+            displayName: Install Mailpit
+
+      - task: NuGetAuthenticate@1
+        displayName: NuGet authenticate
+
+      - task: Cache@2
+        displayName: Cache NuGet packages
+        inputs:
+          key: 'nuget | "$(Agent.OS)" | **/*.csproj'
+          restoreKeys: |
+            nuget | "$(Agent.OS)"
+          path: $(NUGET_PACKAGES)
+
+      - script: dotnet restore $(solution) -p:Configuration=$(buildConfiguration)
+        displayName: Restore
+
+      - script: dotnet tool restore
+        displayName: Restore local tools
+
+      # RSA keys are gitignored; upload them to Pipelines > Library > Secure files.
+      - task: DownloadSecureFile@1
+        name: privateKey
+        displayName: Download private.key
+        inputs:
+          secureFile: notification-private.key
+
+      - task: DownloadSecureFile@1
+        name: publicKey
+        displayName: Download public.key
+        inputs:
+          secureFile: notification-public.key
+
+      - script: |
+          mkdir -p Notification/Keys
+          cp "$(privateKey.secureFilePath)" Notification/Keys/private.key
+          cp "$(publicKey.secureFilePath)" Notification/Keys/public.key
+        displayName: Copy keys
+
+      # The only build; later steps reuse it with --no-build.
+      - script: dotnet build $(solution) --no-restore -c $(buildConfiguration) -warnaserror
+        displayName: Verify static code analysis
+
+      # The command exits 0 whatever it finds, so the verdict is read from its output.
+      # --no-restore: otherwise it re-restores in Debug and the publish step ships no package DLLs.
+      - script: |
+          vulnerable="$(dotnet list $(solution) package --vulnerable --include-transitive --no-restore)"
+          echo "$vulnerable"
+          if echo "$vulnerable" | grep -q 'has the following vulnerable packages'; then
+            echo "##vso[task.logissue type=error]Vulnerable packages found; see the Check vulnerable packages step for the list."
+            exit 1
+          fi
+          echo "No known vulnerabilities."
+        displayName: Check vulnerable packages
+        env:
+          Configuration: $(buildConfiguration) # MSBuild reads it as a property, so the Release package references resolve
+
+      # SMTP on localhost:1025, API on localhost:8025. Reuses a Mailpit that is already running.
+      - script: |
+          if (exec 3<>/dev/tcp/127.0.0.1/8025) 2>/dev/null; then
+            echo "Mailpit is already running"
+            exit 0
+          fi
+          nohup mailpit --listen 127.0.0.1:8025 --smtp 127.0.0.1:1025 \
+            --smtp-auth-accept-any --smtp-auth-allow-insecure \
+            > "$(mailpitLog)" 2>&1 &
+          for i in $(seq 1 30); do
+            (exec 3<>/dev/tcp/127.0.0.1/8025) 2>/dev/null && echo "Mailpit is ready" && exit 0
+            sleep 1
+          done
+          echo "Mailpit did not start"
+          exit 1
+        displayName: Start Mailpit
+
+      - task: DotNetCoreCLI@2
+        displayName: Run tests
+        inputs:
+          command: test
+          projects: $(testProject)
+          arguments: >-
+            --no-build
+            -c $(buildConfiguration)
+            --settings Notification.Tests/coverlet.runsettings
+            --collect "XPlat Code Coverage"
+            --blame-hang
+            --blame-hang-timeout 5m
+          publishTestResults: true
+          testRunTitle: Notification.Tests ($(buildConfiguration), ${{ parameters.agentPool }})
+
+      # minimumCoverageThresholds is passed without a leading dash; with one, the gate does nothing.
+      - script: |
+          dotnet reportgenerator \
+            -reports:"$(coverageDirectory)/**/coverage.cobertura.xml" \
+            -targetdir:"$(Agent.TempDirectory)/coverage-report" \
+            -reporttypes:TextSummary \
+            minimumCoverageThresholds:lineCoverage=70
+          status=$?
+          cat "$(Agent.TempDirectory)/coverage-report/Summary.txt" || true
+          exit $status
+        displayName: Verify code coverage
+        condition: succeeded()
+
+      - task: PublishCodeCoverageResults@2
+        displayName: Publish code coverage
+        condition: succeededOrFailed()
+        inputs:
+          summaryFileLocation: $(coverageDirectory)/**/coverage.cobertura.xml
+
+      - task: DotNetCoreCLI@2
+        displayName: Publish code
+        condition: and(succeeded(), eq(variables.isDeployable, 'true'))
+        inputs:
+          command: publish
+          projects: $(appProject)
+          arguments: --no-build -c $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)
+          publishWebProjects: false
+          zipAfterPublish: true
+
+      - task: PublishBuildArtifacts@1
+        displayName: Publish artifact
+        condition: and(succeeded(), eq(variables.isDeployable, 'true'))
+
+      - task: AzureWebApp@1
+        displayName: Deploy Azure Web App
+        condition: and(succeeded(), eq(variables.isDeployable, 'true'))
+        inputs:
+          azureSubscription: service-connection-zuhid
+          appName: zu-app-test-notification
+          appType: webAppLinux
+          package: $(Build.ArtifactStagingDirectory)/*.zip
+
+      - script: cat "$(mailpitLog)" || echo "No Mailpit log - it was already running before this job."
+        displayName: Mailpit logs
+        condition: failed()

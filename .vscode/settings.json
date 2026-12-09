@@ -11,6 +11,9 @@
   "editor.wordWrapColumn": 200,
   "explorer.fileNesting.enabled": true,
   "explorer.fileNesting.expand": false,
+  "explorer.fileNesting.patterns": {
+    "appsettings.json": "appsettings.*.json",
+  },
   "files.eol": "\n",
   "files.insertFinalNewline": true,
   "terminal.integrated.defaultProfile.windows": "Git Bash",

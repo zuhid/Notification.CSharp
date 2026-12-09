@@ -7,10 +7,12 @@ public class AppSetting(IConfiguration configuration) : SettingBase(configuratio
     public SmtpSetting Smtp { get; init; } = default!;
     public class SmtpSetting
     {
-        public string Host { get; init; } = default!;
         public int Port { get; init; }
+        public int RetryCount { get; init; } = 3;
         public string From { get; init; } = default!;
-        public int RetryCount { get; init; }
-        public TimeSpan RetryInterval { get; init; }
+        public string Host { get; init; } = default!;
+        public string? Password { get; init; }
+        public string? Username { get; init; }
+        public TimeSpan RetryInterval { get; init; } = TimeSpan.FromSeconds(90);
     }
 }

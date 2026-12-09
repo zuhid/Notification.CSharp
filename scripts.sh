@@ -1,15 +1,18 @@
 #!/bin/bash
 
 ################################################## variables ##################################################
-mailhog_image="mailhog/mailhog:v1.0.1"
-mailhog_container="mailhog"
+mailpit_image="axllent/mailpit:v1.34"
+mailpit_container="mailpit"
 
 ################################################## functions ##################################################
 
-docker_install_mailhog(){
+docker_install_mailpit(){
   # open in http://localhost:8025
-  docker container rm $mailhog_container --force
-  docker run --name $mailhog_container --detach --publish 1025:1025 --publish 8025:8025 $mailhog_image
+  docker container rm $mailpit_container --force
+  docker run --name $mailpit_container --detach --publish 1025:1025 --publish 8025:8025 \
+    --env MP_SMTP_AUTH_ACCEPT_ANY=true \
+    --env MP_SMTP_AUTH_ALLOW_INSECURE=true \
+    $mailpit_image
 }
 
 solution_initilize(){
@@ -49,7 +52,7 @@ run_test() {
 
 ################################################## execute ##################################################
 clear
-# docker_install_mailhog
+# docker_install_mailpit
 # solution_initilize
 # generate_rsa_keys Notification
 # update_dotnet_packages

@@ -1,5 +1,8 @@
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -8,66 +11,67 @@ namespace Zuhid.Notification.Tests.Integration;
 
 // End-to-end tests through the real HTTP pipeline (routing, model binding). Each endpoint only
 // queues a message for the background service to process, so the HTTP response body is always
-// empty — assertions instead poll MailHog (localhost:8025), which the dev SMTP setting
-// (localhost:1025) delivers to.
-public class AuthControllerTests(WebApplicationFactory<Program> factory) : IClassFixture<WebApplicationFactory<Program>>
+// empty — assertions instead poll the Mailpit API of the local Mailpit (http://localhost:8025),
+// which the dev SMTP setting (localhost:1025) delivers to. Set MAILPIT_URL to use another
+// Mailpit. The Mailpit API is called with
+// the same Smtp:Username and Smtp:Password the app sends mail with.
+public class AuthControllerTests : IClassFixture<WebApplicationFactory<Program>>
 {
-    private static readonly HttpClient MailHogClient = new() { BaseAddress = new Uri("http://localhost:8025") };
-    private readonly HttpClient _client = factory.CreateClient();
+    private static HttpClient MailpitClient = default!;
+    private readonly HttpClient _client;
 
-    // Polls MailHog for a message sent to `to` with the given subject and returns its decoded body.
+    public AuthControllerTests(WebApplicationFactory<Program> factory)
+    {
+        _client = factory.CreateClient();
+        MailpitClient ??= CreateMailpitClient(factory.Services.GetRequiredService<IConfiguration>());
+    }
+
+    private static HttpClient CreateMailpitClient(IConfiguration configuration)
+    {
+        var client = new HttpClient
+        {
+            BaseAddress = new Uri(Environment.GetEnvironmentVariable("MAILPIT_URL") ?? "http://localhost:8025"),
+        };
+        var username = configuration["Smtp:Username"];
+        if (!string.IsNullOrEmpty(username))
+        {
+            var credentials = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{configuration["Smtp:Password"]}"));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", credentials);
+        }
+        return client;
+    }
+
+    // Polls Mailpit for a message sent to `to` with the given subject and returns its body
+    // (HTML when there is one, otherwise plain text). Mailpit returns bodies already decoded.
     private static async Task<string> WaitForMessage(string to, string subject)
     {
+        var query = Uri.EscapeDataString($"to:\"{to}\" subject:\"{subject}\"");
         for (var i = 0; i < 20; i++)
         {
             await Task.Delay(500);
-            var response = await MailHogClient.GetAsync($"/api/v2/search?kind=to&query={Uri.EscapeDataString(to)}");
+            var response = await MailpitClient.GetAsync($"/api/v1/search?query={query}");
             if (!response.IsSuccessStatusCode)
             {
                 continue;
             }
 
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            foreach (var item in doc.RootElement.GetProperty("items").EnumerateArray())
+            using var search = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            foreach (var item in search.RootElement.GetProperty("messages").EnumerateArray())
             {
-                var content = item.GetProperty("Content");
-                var headers = content.GetProperty("Headers");
-                if (headers.GetProperty("Subject")[0].GetString() != subject)
+                // Search matches substrings, so check the subject exactly
+                if (item.GetProperty("Subject").GetString() != subject)
                 {
                     continue;
                 }
 
-                var body = content.GetProperty("Body").GetString() ?? string.Empty;
-                var encoding = headers.TryGetProperty("Content-Transfer-Encoding", out var cte) ? cte[0].GetString() : null;
-                return encoding switch
-                {
-                    "base64" => Encoding.UTF8.GetString(Convert.FromBase64String(body)),
-                    "quoted-printable" => DecodeQuotedPrintable(body),
-                    _ => body,
-                };
+                var id = item.GetProperty("ID").GetString();
+                using var message = JsonDocument.Parse(await MailpitClient.GetStringAsync($"/api/v1/message/{id}"));
+                var html = message.RootElement.GetProperty("HTML").GetString();
+                return string.IsNullOrEmpty(html) ? message.RootElement.GetProperty("Text").GetString() ?? string.Empty : html;
             }
         }
 
-        throw new TimeoutException($"No MailHog message found for to:{to} subject:{subject}");
-    }
-
-    private static string DecodeQuotedPrintable(string input)
-    {
-        input = input.Replace("=\r\n", "").Replace("=\n", "");
-        var bytes = new List<byte>();
-        for (var i = 0; i < input.Length; i++)
-        {
-            if (input[i] == '=' && i + 2 < input.Length && Uri.IsHexDigit(input[i + 1]) && Uri.IsHexDigit(input[i + 2]))
-            {
-                bytes.Add(Convert.ToByte(input.Substring(i + 1, 2), 16));
-                i += 2;
-            }
-            else
-            {
-                bytes.AddRange(Encoding.UTF8.GetBytes(input[i].ToString()));
-            }
-        }
-        return Encoding.UTF8.GetString([.. bytes]);
+        throw new TimeoutException($"No Mailpit message found for to:{to} subject:{subject}");
     }
 
     [Fact]
